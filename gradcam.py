@@ -9,6 +9,13 @@ import torch.nn as nn
 import torch.nn.functional as F
 from typing import Optional, Tuple
 
+# NOTE: get_patch_grid / get_num_prefix_tokens are intentionally duplicated
+# here rather than imported from train_vit_agm.py. That module mutates the
+# CONFIG dict shared with train_vit.py at import time (module-level
+# CONFIG.update({...})), so importing anything from it as a side channel
+# would silently corrupt train_vit.CONFIG for any other generator running
+# in the same process (e.g. table_cls_vit in generate_paper_outputs.py).
+
 
 # ------------------------------------------------------------------ #
 #  Single-image Grad-CAM (inference / dataset generation)             #
@@ -40,6 +47,82 @@ class GradCAM:
             # ReLU zeroed all activations (weighted sums are all negative).
             # Fall back to abs-value normalization so the figure remains informative.
             cam = np.abs(raw.squeeze().cpu().numpy())
+            if cam.max() > 0:
+                cam /= cam.max()
+        return cam
+
+
+def get_patch_grid(model: nn.Module) -> Tuple[int, int]:
+    """(H_p, W_p) patch-token grid, e.g. (14, 14) for patch16 @ 224."""
+    return model.backbone.patch_embed.grid_size
+
+
+def get_num_prefix_tokens(model: nn.Module) -> int:
+    """Number of non-patch tokens (CLS [+ distillation]) prepended to the
+    patch sequence; excluded from the Grad-CAM spatial weighting since they
+    carry no fixed spatial location."""
+    return getattr(model.backbone, "num_prefix_tokens", 1)
+
+
+class ViTGradCAM:
+    """
+    Grad-CAM adapted for ViT/DeiT backbones (single image, batch size 1).
+
+    Standard Grad-CAM reads a (C, H, W) conv feature map. A ViT has no such
+    map: every block operates on a (B, N, C) token sequence (1 CLS token +
+    N patch tokens) at constant resolution. We hook the output of
+    `target_layer` (expected to be blocks[-1].norm1, the pre-attention
+    LayerNorm of the last transformer block, the same target layer the
+    pytorch-grad-cam library uses for ViT/DeiT) and, at generate() time,
+    drop the CLS (+ distillation) token(s), then apply the standard
+    Grad-CAM recipe (per-channel gradient-averaged weights, ReLU-activated
+    weighted sum) over the remaining patch tokens before reshaping to the
+    (H_p, W_p) patch grid, following the same row-major order the patch
+    embedding used to flatten the image into patches.
+
+    blocks[-1].norm1 rather than blocks[-1]'s own output: with the standard
+    ViT pooling (global_pool="token"), the classifier reads only the CLS row
+    of the last block's own output, so the gradient at the patch-token rows
+    of that tensor is exactly zero. Patch tokens only reach the loss through
+    the self-attention computed inside the last block, so norm1's output
+    (that block's attention input) is the deepest point with a nonzero
+    patch-token gradient.
+    """
+
+    def __init__(self, model: nn.Module, target_layer: nn.Module,
+                 grid_size: Tuple[int, int], num_prefix: int):
+        self.model      = model
+        self.grid_size  = grid_size
+        self.num_prefix = num_prefix
+        self.tokens     = None
+        self.grad       = None
+        target_layer.register_forward_hook(
+            lambda m, i, o: setattr(self, "tokens", o.detach())
+        )
+        target_layer.register_full_backward_hook(
+            lambda m, gi, go: setattr(self, "grad", go[0].detach())
+        )
+
+    def generate(self, image_tensor: torch.Tensor, class_idx: int) -> np.ndarray:
+        """Returns a normalised [0,1] CAM heatmap (H_p, W_p)."""
+        self.model.zero_grad()
+        logits = self.model(image_tensor)
+        logits[0, class_idx].backward()
+
+        gh, gw = self.grid_size
+        patch_grad = self.grad[:, self.num_prefix:, :]     # (1, N, C)
+        patch_act  = self.tokens[:, self.num_prefix:, :]    # (1, N, C)
+
+        weights = patch_grad.mean(dim=1, keepdim=True)             # (1, 1, C)
+        raw     = (weights * patch_act).sum(dim=2)                 # (1, N) — pre-ReLU, signed
+        cam     = F.relu(raw).squeeze(0).reshape(gh, gw).cpu().numpy()
+        cam    -= cam.min()
+        if cam.max() > 0:
+            cam /= cam.max()
+        else:
+            # ReLU zeroed all activations (weighted sums are all negative).
+            # Fall back to abs-value normalization so the figure remains informative.
+            cam = np.abs(raw.squeeze(0).reshape(gh, gw).cpu().numpy())
             if cam.max() > 0:
                 cam /= cam.max()
         return cam
@@ -128,6 +211,11 @@ def get_target_layer(
         return model.backbone.features.denseblock4
     elif "resnet" in net_key or net_key in {"50", "152"}:
         return model.backbone.layer4
+    elif "deit" in net_key or "vit" in net_key:
+        # ViT/DeiT target layer for Grad-CAM (and, in train_vit_agm.py, for
+        # AGM): the pre-attention LayerNorm of the last transformer block.
+        # See ViTGradCAM above for why blocks[-1].norm1 and not blocks[-1].
+        return model.backbone.blocks[-1].norm1
     raise ValueError(f"Arquitectura no reconocida: {net_key}")
 
 
@@ -146,9 +234,10 @@ def load_cxr_model(
       "train_cnn"          — checkpoint from train_cnn.py
       "train_cnn_enhanced" — checkpoint from train_cnn_enhanced_fullbackward.py;
                              identical CXRModel architecture, different training loop
+      "train_vit"          — checkpoint from train_vit.py or train_vit_agm.py;
+                             both use the same CXRModel/build_model from train_vit.py
       "keras_converted"    — checkpoint from keras_to_pytorch.py
     """
-    from train_cnn import build_model  # lazy to avoid circular imports
     ckpt = torch.load(model_path, map_location=device, weights_only=False)
     if model_source == "keras_converted" or "tf2torch_model" in model_path:
         model = ckpt["model"]
@@ -163,9 +252,21 @@ def load_cxr_model(
             if children and isinstance(children[-1], nn.Sigmoid):
                 # Replace Sequential(Linear, Sigmoid) with just Linear
                 model.layer_dict["output"] = children[0] if len(children) == 2 else nn.Sequential(*children[:-1])
+    elif model_source == "train_vit":
+        # Lazy import: train_vit.py only, never train_vit_agm.py, which
+        # mutates the shared CONFIG dict at import time (see the note at the
+        # top of this file) and would corrupt it for other callers in the
+        # same process. Both train_vit.py and train_vit_agm.py checkpoints
+        # use the identical CXRModel architecture from train_vit.build_model.
+        from train_vit import build_model
+        cfg      = ckpt.get("config", {})
+        net_type = cfg.get("model_name") or ckpt.get("model_name") or "deit_tiny"
+        model    = build_model(net_type, device)
+        model.load_state_dict(ckpt["model_state_dict"])
     else:
         # Both "train_cnn" and "train_cnn_enhanced" use CXRModel from build_model.
         # Enhanced checkpoints store model_name inside config just like plain ones.
+        from train_cnn import build_model  # lazy to avoid circular imports
         cfg      = ckpt.get("config", {})
         net_type = cfg.get("model_name") or ckpt.get("model_name") or "densenet"
         model    = build_model(net_type, device)

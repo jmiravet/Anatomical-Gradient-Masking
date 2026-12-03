@@ -8,7 +8,7 @@ here directly, mirroring train_cnn_agm.py but for a ViT backbone
 Two key features vs. the plain ViT baseline (train_vit.py), analogous to the
 CNN anatomical-gradient-masking (AGM) variant:
 
-1. Full per-pathology backward pass.
+1. Per-mask-group backward pass, split at the gated block's input.
    Instead of a single loss.backward(), N grouped backward calls are made —
    one per ERSM mask group (Cardiomegaly | Pleural Effusion | Lung).
    Pathologies that share a mask (Atelectasis, Lung Opacity, Consolidation,
@@ -19,13 +19,55 @@ CNN anatomical-gradient-masking (AGM) variant:
    Each ∂L_k/∂feat already flows through the classifier weights for neuron k
    before reaching the shared feature map, so the sum is always correct.
 
+   Those N passes do NOT each traverse the whole network. The only
+   group-dependent operation is the mask on blocks[idx].norm1's output, so
+   everything below the gated block is one shared linear operator. The graph
+   is cut at the INPUT of that block: the N passes stop there and add their
+   gradients together on the cut tensor, and ONE backward carries the sum
+   through the encoder blocks below and the patch embedding.
+
+   The cut must be at the block INPUT, not at norm1's output, because a ViT
+   block adds its input straight to its own output:
+       x = x + drop_path(ls(attn(norm1(x))))
+   Detaching norm1(x) would leave that residual path still connecting the two
+   halves, and the split would not be a split at all. Cutting at the block
+   input leaves norm1(x) — and the anatomical gate on it — above the cut,
+   where it belongs, while the residual contribution reaches the cut tensor
+   ungated, exactly as it does today.
+
+   The split is exact, not an approximation; see agm_backward.py for the
+   argument and bench_backward.py for the timings and the gradient check.
+   With gated_block_index = -1 the shared pass covers all but the last block,
+   so the saving grows with encoder depth.
+
 2. Single-scale anatomical gradient masking on the ViT token sequence.
    Unlike the CNN version (one conv feature map per spatial scale), a ViT has
    no natural multi-scale hierarchy: every encoder block operates on the same
    (B, N, C) token sequence. So the mask is applied at a single point: a
-   tensor.register_hook on the OUTPUT of the LAST transformer encoder block
-   (backbone.blocks[-1]), the most semantically deep representation, in the
-   same spirit as gating the deepest CNN block (denseblock4 / layer4).
+   tensor.register_hook on the OUTPUT of blocks[-1].norm1 — the pre-attention
+   LayerNorm at the input of the LAST transformer block.
+
+   This is the same target layer the pytorch-grad-cam library (Gildenblat)
+   uses for Grad-CAM on standard ViT/DeiT models — `target_layers =
+   [model.blocks[-1].norm1]` with a reshape_transform that drops the CLS
+   token and reshapes the rest to (H_p, W_p, C). We reuse that convention
+   here for gradient masking instead of visualization.
+
+   Why blocks[-1].norm1 and not blocks[-1]'s own output: build_model()
+   (train_vit.py) uses timm's default global_pool="token" — the
+   classification head reads only the CLS row (norm(x)[:, 0]) of the final
+   block's OUTPUT. LayerNorm is per-token, so the gradient of the loss
+   w.r.t. the *patch*-token rows of blocks[-1]'s own output is exactly zero
+   — they are simply never read. Hooking there is a silent no-op: masking a
+   zero gradient is still zero. Patch tokens only reach the loss THROUGH the
+   self-attention computed INSIDE blocks[-1] (the CLS query attends to every
+   input token of that block), so the first point upstream with a nonzero
+   patch-token gradient is blocks[-1]'s attention input, i.e. norm1(x) where
+   x is blocks[-2]'s output. Hooking the post-norm tensor rather than
+   blocks[-2]'s raw output also sidesteps the large-norm "outlier token"
+   activations known to appear in deep ViT residual streams (see e.g. the
+   "Vision Transformers Need Registers" literature), which would otherwise
+   dominate the raw, un-normalised gradient.
    During backward the gradient of the patch tokens (CLS token excluded) is
    multiplied by
        (1 − w) + w × mask_group_at_patch_grid_resolution
@@ -70,7 +112,13 @@ from train_vit import (
     set_seed,
     get_scheduler,
 )
-from utils import PATHOLOGY_TO_MASK_GROUP, MASK_GROUPS, MASK_GROUP_IDX
+from agm_backward import (
+    GraphCut,
+    build_mask_groups,
+    cut_at_module_input,
+    group_bce,
+)
+from utils import MASK_GROUPS
 
 
 # ------------------------------------------------------------------ #
@@ -82,14 +130,29 @@ CONFIG.update({
     "val_csv_path":         "/scratch/CheXpert-v1.0/rois_all/val.csv",
     "model_name":           "deit_tiny",
     "run_name":             "deit_tiny_enhanced_fullbackward_v1",
-    # Single scalar: only one hook location (last transformer block output),
-    # unlike the CNN version's per-scale list.
+    # Single scalar: only one hook location (see gated_block_index below and
+    # get_gated_transformer_block), unlike the CNN version's per-scale list.
     "gradient_mask_weight":  0.9,
+    # Which encoder block's pre-attention norm1 to hook, as an index into
+    # model.backbone.blocks (negative = from the end, -1 = last block).
+    # Trade-off, not a solved question: mean attention distance grows with
+    # depth (Dosovitskiy et al. 2021), so late blocks mix information from
+    # across the whole image and a patch token there no longer corresponds
+    # tightly to its original image patch. But ViT keeps the token grid at
+    # constant resolution throughout (no pooling) and has strong residual
+    # connections that carry positional information forward largely intact
+    # (Raghu et al. 2021, NeurIPS — "Do Vision Transformers See Like CNNs?"),
+    # which is why -1 (pytorch-grad-cam's ViT/DeiT Grad-CAM target layer)
+    # still yields spatially coherent maps in practice. Move this earlier
+    # (e.g. towards the middle of the block list) to trade some semantic
+    # depth for tighter spatial correspondence — worth comparing empirically
+    # on validation AUC rather than assuming either extreme is better.
+    "gated_block_index":     -1,
     # resume_path: full checkpoint resume (weights + optimizer + scheduler + epoch)
     "resume_path":          None, #"models/best_deit_tiny_enhanced_fullbackward.pt",
     # pretrain_path: warm-start from a plain ViT checkpoint (weights only, epoch resets to 1)
     "pretrain_path":        None, #"models/best_deit_tiny.pt"
-    "mixup":                False,
+    "mixup":                True,
     "dropout_rate":         0.3,
 })
 
@@ -275,6 +338,7 @@ def build_enhanced_loaders(
         transforms.RandomAdjustSharpness(sharpness_factor=2, p=0.3),
         transforms.GaussianNoise(mean=0.0, sigma=0.02, clip=True),
         transforms.Normalize(mean=[0.449], std=[0.226]),
+        transforms.RandomErasing(p=0.25, scale=(0.02, 0.33), ratio=(0.3, 3.3), value=0),
     ])
 
     geo_val = transforms.Resize((sz, sz))
@@ -354,14 +418,46 @@ def evaluate(
 # ------------------------------------------------------------------ #
 #  ViT token-grid helpers                                              #
 # ------------------------------------------------------------------ #
-def get_last_transformer_block(model: nn.Module) -> nn.Module:
+def get_gated_transformer_block(model: nn.Module) -> nn.Module:
     """
-    Returns the last transformer encoder block. A forward hook on this
-    module's output is where the gradient mask is applied — the analogue of
-    the deepest conv block (denseblock4 / layer4) in the CNN version, since a
-    ViT has no other multi-scale spatial hierarchy to hook into.
+    Returns the encoder block singled out by CONFIG["gated_block_index"]
+    (default -1 = last block). Two things hang off it:
+
+      * its .norm1 output is where the anatomical gate is applied,
+      * its INPUT is where the autograd graph is cut so the grouped backwards
+        can share everything below (see cut_at_module_input in agm_backward).
+
+    Index -1 makes blocks[-1].norm1 the same target layer pytorch-grad-cam
+    uses for ViT/DeiT Grad-CAM (`target_layers = [model.blocks[-1].norm1]`);
+    see the CONFIG comment on gated_block_index for the
+    spatial-fidelity-vs-depth trade-off involved in choosing a different one.
+
+    Whichever block is chosen, the gate goes on norm1's output rather than on
+    the block's own output: with timm's default global_pool="token", the
+    classifier reads only the CLS row of the FINAL block's own output, so
+    the patch-token gradient at blocks[-1]'s own output is always exactly
+    zero (never read downstream) — hooking it directly would silently do
+    nothing for idx=-1. norm1(x) is what that block's self-attention
+    actually consumes, and the CLS query DOES attend to every row of it, so
+    this is the deepest point with a nonzero patch-token gradient. Using the
+    post-norm tensor also avoids the large-norm outlier activations known to
+    appear in deep ViT residual streams.
     """
-    return model.backbone.blocks[-1]
+    idx = CONFIG.get("gated_block_index", -1)
+    blocks = model.backbone.blocks
+    try:
+        target_block = blocks[idx]
+    except IndexError:
+        raise ValueError(
+            f"gated_block_index={idx} out of range for {len(blocks)} blocks"
+        )
+    if not hasattr(target_block, "norm1"):
+        raise ValueError(
+            f"Block at index {idx} ({type(target_block).__name__}) has no "
+            "'norm1' submodule; gradient masking needs a pre-attention norm "
+            "to hook."
+        )
+    return target_block
 
 
 def get_patch_grid(model: nn.Module) -> Tuple[int, int]:
@@ -397,7 +493,7 @@ def train(
     criterion:     nn.Module,
     optimizer:     optim.Optimizer,
     scheduler,
-    last_block:    nn.Module,
+    gated_block:   nn.Module,
     grid_size:     Tuple[int, int],
     num_prefix:    int,
     epochs:        int,
@@ -414,17 +510,21 @@ def train(
     # Keep a reference to the unwrapped model for state_dict / backbone access
     _raw_model = model.module if isinstance(model, DDP) else model
 
-    _label_cols = CONFIG["label_cols"]
-    _group_info: Dict[str, dict] = {}
-    _group_order: List[str] = []
-    for _k, _col in enumerate(_label_cols):
-        _group = PATHOLOGY_TO_MASK_GROUP[_col]
-        if _group not in _group_info:
-            _group_info[_group] = {"ks": [], "mask_ch": MASK_GROUP_IDX[_group]}
-            _group_order.append(_group)
-        _group_info[_group]["ks"].append(_k)
-    _groups     = [_group_info[g] for g in _group_order]
+    _groups     = build_mask_groups(CONFIG["label_cols"])
     _num_groups = len(_groups)
+
+    # The gate lives on norm1's output; the graph is cut one step earlier, at
+    # the block's input, so the residual path around norm1 does not keep the
+    # two halves of the graph connected.
+    gated_norm = gated_block.norm1
+    if is_main():
+        idx   = CONFIG.get("gated_block_index", -1) % len(_raw_model.backbone.blocks)
+        below = f"blocks 0..{idx - 1} and the patch embedding" if idx > 0 else "the patch embedding"
+        print(
+            f"gradient mask weight {gm_weight} on blocks[{idx}].norm1 — graph cut "
+            f"at that block's input: grouped backwards above it, one shared "
+            f"backward for {below}"
+        )
 
     resume_path   = CONFIG.get("resume_path")
     pretrain_path = CONFIG.get("pretrain_path")
@@ -481,62 +581,84 @@ def train(
 
             optimizer.zero_grad(set_to_none=True)
 
-            tokens_holder: Dict[str, Optional[torch.Tensor]] = {"tokens": None}
+            # The ENTIRE step — forward included — runs inside no_sync().
+            # DDP arms its reducer in forward(), not in backward(): with the
+            # forward outside the context the reducer stays live and fires on
+            # the first backward, which wrapping only the backwards does not
+            # prevent (PyTorch's own no_sync() docstring: "The forward pass
+            # should be included inside the context manager, or else gradients
+            # will still be synchronized").
+            #
+            # Leaving it armed is actively wrong here, on two counts. DDP's
+            # forward-time search for unused parameters walks the graph from
+            # the logits and stops at the cut, so it marks the whole lower half
+            # of the network unused — even though the shared backward does
+            # produce gradients there. And every autograd hook writes DDP's
+            # local_used_map, which is only reset when the reducer finalises:
+            # the hooks fired by the later backwards leave that map dirty, and
+            # the NEXT step then fails with "Encountered gradient which is
+            # undefined, but still allreduced by DDP reducer".
+            #
+            # With the whole step inside no_sync() the reducer is never armed;
+            # gradients are averaged manually after the loop with a single flat
+            # all_reduce. The one thing this gives up is DDP's per-forward
+            # buffer broadcast, so each rank keeps its own BatchNorm running
+            # stats — but that broadcast copies rank 0's stats to the others,
+            # and rank 0 is the only rank that validates and saves, so the
+            # checkpoint and the reported metrics are unchanged.
+            step_ctx = model.no_sync() if isinstance(model, DDP) else contextlib.nullcontext()
+            with step_ctx:
+                tokens_holder: Dict[str, Optional[torch.Tensor]] = {"tokens": None}
 
-            def _fwd_hook(module, inp, out):
-                tokens_holder["tokens"] = out
+                def _fwd_hook(module, inp, out):
+                    tokens_holder["tokens"] = out
 
-            h_fwd = last_block.register_forward_hook(_fwd_hook)
-            logits = model(images)
-            h_fwd.remove()
+                cut   = GraphCut()
+                h_cut = cut_at_module_input(gated_block, cut)
+                h_fwd = gated_norm.register_forward_hook(_fwd_hook)
+                logits = model(images)
+                h_fwd.remove()
+                h_cut.remove()
 
-            tokens  = tokens_holder["tokens"]          # (B, N, C)
-            can_gate = tokens is not None and tokens.requires_grad
-            pw = getattr(criterion, "pos_weight", None)
+                tokens  = tokens_holder["tokens"]          # (B, N, C)
+                can_gate = tokens is not None and tokens.requires_grad
+                pw = getattr(criterion, "pos_weight", None)
 
-            for gi, info in enumerate(_groups):
-                ks      = info["ks"]
-                mask_ch = info["mask_ch"]
-                is_last = gi == _num_groups - 1
+                for gi, info in enumerate(_groups):
+                    mask_ch = info["mask_ch"]
+                    is_last = gi == _num_groups - 1
 
-                bwd_hooks = []
-                if can_gate:
-                    mk_flat = mask_to_patch_grid(
-                        spatial_masks[:, mask_ch : mask_ch + 1], grid_size,
-                    )  # (B, N_patches, 1)
+                    bwd_hooks = []
+                    if can_gate:
+                        mk_flat = mask_to_patch_grid(
+                            spatial_masks[:, mask_ch : mask_ch + 1], grid_size,
+                        )  # (B, N_patches, 1)
 
-                    def _bwd_hook(grad, m=mk_flat, w=gm_weight, npre=num_prefix):
-                        g = grad.clone()
-                        g[:, npre:, :] = g[:, npre:, :] * ((1.0 - w) + w * m)
-                        return g
+                        def _bwd_hook(grad, m=mk_flat, w=gm_weight, npre=num_prefix):
+                            g = grad.clone()
+                            g[:, npre:, :] = g[:, npre:, :] * ((1.0 - w) + w * m)
+                            return g
 
-                    bwd_hooks.append(tokens.register_hook(_bwd_hook))
+                        bwd_hooks.append(tokens.register_hook(_bwd_hook))
 
-                group_loss = None
-                for k in ks:
-                    t_k = labels[:, k]
-                    if smoothing > 0.0:
-                        t_k = t_k * (1.0 - smoothing) + 0.5 * smoothing
-                    pw_k  = pw[k : k + 1] if pw is not None else None
-                    raw_k = F.binary_cross_entropy_with_logits(
-                        logits[:, k], t_k, pos_weight=pw_k, reduction="none"
+                    group_loss = group_bce(
+                        logits, labels, label_mask, info["ks"], pw, smoothing,
                     )
-                    lmask_k = label_mask[:, k]
-                    loss_k  = (raw_k * lmask_k).sum() / lmask_k.sum().clamp(min=1.0)
-                    group_loss = loss_k if group_loss is None else group_loss + loss_k
 
-                # All backward passes run inside no_sync() to prevent DDP's
-                # reducer from firing mid-loop. prepare_for_backward() is called
-                # during forward() (outside no_sync) which arms the C++ reducer;
-                # keeping every backward in no_sync() stops it from marking
-                # parameters "ready" multiple times. Gradients are averaged
-                # manually after the loop with a single flat all_reduce.
-                bwd_ctx = model.no_sync() if isinstance(model, DDP) else contextlib.nullcontext()
-                with bwd_ctx:
+                    # Stops at the cut, a graph leaf: only the gated block and the
+                    # head are traversed. retain_graph applies to that upper half
+                    # only — the encoder blocks below are never visited here, so
+                    # their buffers survive for the shared backward.
                     group_loss.backward(retain_graph=not is_last)
 
-                for h in bwd_hooks:
-                    h.remove()
+                    for h in bwd_hooks:
+                        h.remove()
+
+                # One backward for every block below the cut plus the patch
+                # embedding, carrying the sum of the gradients each group left on
+                # the cut tensor: the gated contribution that came through
+                # norm1/attn, and the ungated one that came through the residual.
+                cut.backward()
 
             # Manual gradient averaging across ranks (replaces DDP's automatic
             # all_reduce, which cannot handle multiple backward passes per batch).
@@ -670,9 +792,13 @@ def main() -> None:
     raw_model = model   # reference before DDP wrapping for backbone/head access
 
     if world_size > 1:
-        model = DDP(model, device_ids=[int(os.environ["LOCAL_RANK"])], find_unused_parameters=True)
+        # find_unused_parameters is off: the reducer is never armed (the whole
+        # step runs inside no_sync()), so its per-forward graph search would
+        # only cost time. Gradients are all-reduced manually in train().
+        model = DDP(model, device_ids=[int(os.environ["LOCAL_RANK"])],
+                    find_unused_parameters=False)
 
-    last_block  = get_last_transformer_block(raw_model)
+    gated_block = get_gated_transformer_block(raw_model)
     grid_size   = get_patch_grid(raw_model)
     num_prefix  = get_num_prefix_tokens(raw_model)
 
@@ -683,10 +809,10 @@ def main() -> None:
     criterion = CustomBCEWithLogitsLoss(pos_weight=pw, smoothing=0.1)
     optimizer = optim.AdamW(
         [
-            {"params": raw_model.backbone_parameters(), "lr": scaled_lr * 0.1, "weight_decay": 0.0},
+            {"params": raw_model.backbone_parameters(), "lr": scaled_lr * 0.1, "weight_decay": CONFIG["weight_decay"]},
             {"params": raw_model.head_parameters(),     "lr": scaled_lr,        "weight_decay": CONFIG["weight_decay"]},
         ],
-        betas=(0.95, 0.95),
+        betas=(0.9, 0.999),
     )
     scheduler = get_scheduler(optimizer)
 
@@ -698,7 +824,7 @@ def main() -> None:
     train(
         model, train_loader, valid_loader,
         criterion, optimizer, scheduler,
-        last_block, grid_size, num_prefix,
+        gated_block, grid_size, num_prefix,
         CONFIG["epochs"], device,
         train_sampler=train_sampler,
     )

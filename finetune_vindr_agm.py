@@ -19,9 +19,15 @@ Training strategy:
   - BN running stats frozen so the CheXpert feature statistics are not corrupted
     by the different VinDr pixel distribution.
   - One backward pass per mask group (3 total), each masked by the ERSM spatial
-    prior at every convolutional block.
-  - gradient_mask_weight = [0, 0, 0, 0.75]: only the last DenseNet block is
-    spatially constrained; earlier blocks receive unmasked gradients.
+    prior at every convolutional block. The passes are split at the shallowest
+    masked block: they stop there, add their masked gradients together on the
+    cut tensor, and a SINGLE backward carries the sum through the rest of the
+    network — the lower half is identical for every group, so traversing it
+    three times was pure waste. Exact, not an approximation; see
+    agm_backward.py and bench_backward.py.
+  - gradient_mask_weight = [0, 0, 0, 0.9]: only the last DenseNet block is
+    spatially constrained; earlier blocks receive unmasked gradients, which is
+    also what makes the shared backward cover almost the whole network.
 """
 
 import os
@@ -46,7 +52,16 @@ from train_cnn import (
     CustomBCEWithLogitsLoss,
     set_seed,
 )
-from utils import PATHOLOGY_TO_MASK_GROUP, MASK_GROUPS, MASK_GROUP_IDX
+from agm_backward import (
+    GraphCut,
+    build_mask_groups,
+    cut_at_module_output,
+    describe_cut,
+    group_bce,
+    register_block_mask_hooks,
+    resolve_cut_index,
+)
+from utils import MASK_GROUPS
 
 
 # ------------------------------------------------------------------ #
@@ -336,17 +351,16 @@ def train(
     smoothing  = getattr(criterion, "smoothing", 0.0)
     best_auc   = -float("inf")
 
-    # Build group → pathology-index mapping (done once, reused every batch)
-    _group_info: Dict[str, dict] = {}
-    _group_order: List[str] = []
-    for k, col in enumerate(LABEL_COLS):
-        group = PATHOLOGY_TO_MASK_GROUP[col]
-        if group not in _group_info:
-            _group_info[group] = {"ks": [], "mask_ch": MASK_GROUP_IDX[group]}
-            _group_order.append(group)
-        _group_info[group]["ks"].append(k)
-    _groups     = [_group_info[g] for g in _group_order]
+    # Group → pathology-index mapping (done once, reused every batch)
+    _groups     = build_mask_groups(LABEL_COLS)
     _num_groups = len(_groups)
+
+    # Where the grouped backwards stop and their gradients are added together.
+    # None means no block is masked, so there is nothing to share and each
+    # group falls back to a full backward pass.
+    n_blocks = len(block_layers)
+    i_cut    = resolve_cut_index(n_blocks, gm_weights)
+    print(describe_cut(n_blocks, gm_weights, i_cut))
 
     for epoch in range(1, epochs + 1):
         print(f"\n{'=' * 60}")
@@ -375,10 +389,16 @@ def train(
 
             optimizer.zero_grad(set_to_none=True)
 
-            # Capture intermediate feature maps for gradient masking
-            n_blocks  = len(block_layers)
+            # Capture intermediate feature maps for gradient masking, and cut
+            # the graph at the shallowest masked block. The cut hook goes
+            # FIRST so the capture hook on the same block sees the replaced
+            # (detached) tensor: that leaf is where the gate for the cut block
+            # belongs, and it is what the grouped backwards accumulate on.
             feat_maps: List[Optional[torch.Tensor]] = [None] * n_blocks
+            cut       = GraphCut()
             fwd_hooks = []
+            if i_cut is not None:
+                fwd_hooks.append(cut_at_module_output(block_layers[i_cut], cut))
             for i, layer in enumerate(block_layers):
                 def _make_fwd(idx_: int):
                     def _h(module, inp, output) -> None:
@@ -393,50 +413,31 @@ def train(
 
             pw = getattr(criterion, "pos_weight", None)
 
-            # One backward pass per mask group with spatially-masked gradients
+            # One backward pass per mask group with spatially-masked gradients,
+            # each stopping at the cut instead of traversing the whole network.
             for gi, info in enumerate(_groups):
-                ks      = info["ks"]
-                mask_ch = info["mask_ch"]
                 is_last = gi == _num_groups - 1
 
-                bwd_hooks = []
-                for i, fm in enumerate(feat_maps):
-                    if fm is None or not fm.requires_grad:
-                        continue
-                    w_idx = min(
-                        int(i * len(gm_weights) / n_blocks),
-                        len(gm_weights) - 1,
-                    )
-                    block_weight = gm_weights[w_idx]
-                    mk = F.interpolate(
-                        spatial_masks[:, mask_ch : mask_ch + 1],
-                        size=fm.shape[-2:],
-                        mode="bilinear",
-                        align_corners=False,
-                    )
-                    bwd_hooks.append(
-                        fm.register_hook(
-                            lambda g, m=mk, w=block_weight: g * ((1.0 - w) + w * m)
-                        )
-                    )
+                bwd_hooks = register_block_mask_hooks(
+                    feat_maps, spatial_masks, info["mask_ch"], gm_weights,
+                    first_block=0 if i_cut is None else i_cut,
+                )
 
-                group_loss = None
-                for k in ks:
-                    t_k = labels[:, k]
-                    if smoothing > 0.0:
-                        t_k = t_k * (1.0 - smoothing) + 0.5 * smoothing
-                    pw_k  = pw[k : k + 1] if pw is not None else None
-                    raw_k = F.binary_cross_entropy_with_logits(
-                        logits[:, k], t_k, pos_weight=pw_k, reduction="none"
-                    )
-                    lmask_k = label_mask[:, k]
-                    loss_k  = (raw_k * lmask_k).sum() / lmask_k.sum().clamp(min=1.0)
-                    group_loss = loss_k if group_loss is None else group_loss + loss_k
+                group_loss = group_bce(
+                    logits, labels, label_mask, info["ks"], pw, smoothing,
+                )
 
+                # retain_graph applies to the upper half only: the lower half
+                # is never visited here, so its buffers survive for the shared
+                # backward below.
                 group_loss.backward(retain_graph=not is_last)
 
                 for h in bwd_hooks:
                     h.remove()
+
+            # One backward for the whole lower half, carrying the sum of the
+            # masked gradients every group left on the cut tensor.
+            cut.backward()
 
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
             optimizer.step()

@@ -1,3 +1,5 @@
+import os
+
 import torch
 from torch import nn
 
@@ -93,3 +95,51 @@ PATHOLOGY_TO_MASK_GROUP = {
     "Pneumothorax":     "Lung",
     "Pleural Effusion": "Pleural Effusion",
 }
+
+
+# ------------------------------------------------------------------ #
+#  DataLoader sizing                                                   #
+# ------------------------------------------------------------------ #
+# The ERSM loader reads ~1.2 MB of mask .npy per sample on top of the JPEG, so
+# its workers spend a good share of their time blocked on the filesystem rather
+# than on a core. Running more workers than cores keeps the queue full instead
+# of idling on that I/O — hence the oversubscription factor. Lower it to 1.0 if
+# the node is CPU-bound rather than I/O-bound.
+DATALOADER_OVERSUBSCRIBE = 2.0
+DATALOADER_MAX_WORKERS   = 16
+
+
+def resolve_num_workers(configured=None) -> int:
+    """
+    Number of DataLoader workers for THIS rank.
+
+    An explicit non-negative int in `configured` always wins. Anything else
+    ("auto", None) derives the count from the CPUs actually granted to the
+    process — os.sched_getaffinity, not os.cpu_count(), because SLURM hands out
+    cgroups — divided by the local ranks that share them, which is the same
+    accounting setup_distributed() uses for OMP_NUM_THREADS. Note what that
+    division means: with `--cpus-per-task=12` and 4 ranks on the node, each rank
+    gets 3 cores, not 12.
+    """
+    if isinstance(configured, int) and not isinstance(configured, bool) and configured >= 0:
+        return configured
+    try:
+        n_cpus = len(os.sched_getaffinity(0))
+    except AttributeError:
+        n_cpus = os.cpu_count() or 1
+    local_world_size = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", 1)))
+    per_rank = max(1, n_cpus // local_world_size)
+    return max(1, min(DATALOADER_MAX_WORKERS,
+                      int(round(per_rank * DATALOADER_OVERSUBSCRIBE))))
+
+
+def describe_num_workers(n_workers: int) -> str:
+    """One-line summary of the loader sizing, for the training log."""
+    try:
+        n_cpus = len(os.sched_getaffinity(0))
+    except AttributeError:
+        n_cpus = os.cpu_count() or 1
+    lws = max(1, int(os.environ.get("LOCAL_WORLD_SIZE", 1)))
+    return (f"DataLoader: {n_workers} workers/rank "
+            f"({n_cpus} CPUs visible / {lws} local rank(s) = {n_cpus // lws} per rank, "
+            f"oversubscribed x{DATALOADER_OVERSUBSCRIBE:g} for mask I/O)")

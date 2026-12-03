@@ -6,7 +6,7 @@ here directly (no import from train_cnn_enhanced, which is deprecated).
 
 Two key features vs. the plain CNN baseline:
 
-1. Full per-pathology backward pass.
+1. Per-mask-group backward pass, split at the shallowest masked block.
    Instead of a single loss.backward(), N grouped backward calls are made —
    one per ERSM mask group (Cardiomegaly | Pleural Effusion | Lung).
    Pathologies that share a mask (Atelectasis, Lung Opacity, Consolidation,
@@ -16,6 +16,18 @@ Two key features vs. the plain CNN baseline:
        ∂(Σ L_k)/∂feat = Σ ∂L_k/∂feat
    Each ∂L_k/∂feat already flows through the classifier weights for neuron k
    before reaching the shared feature map, so the sum is always correct.
+
+   Those N passes do NOT each traverse the whole network. They differ only
+   from the shallowest masked block upwards; below it every group applies the
+   same (identity) gate, so the backward there is one shared linear operator.
+   The graph is therefore cut at that block: the N passes stop at the cut and
+   add their masked gradients together on the cut tensor, and ONE backward
+   carries the sum through the rest of the network. Exact, not approximate —
+   see agm_backward.py for the argument and bench_backward.py for the timings
+   and the gradient check. With gradient_mask_weight = [0, 0, 0, 0.9] only
+   denseblock4 is masked, so the shared pass covers ~all of the network and
+   the step costs about as much as an unmasked one (2.3x faster than running
+   the three full backwards).
 
 2. Multi-scale anatomical gradient masking.
    A tensor.register_hook is placed on the output tensor of every convolutional
@@ -60,7 +72,16 @@ from train_cnn import (
     set_seed,
     get_scheduler,
 )
-from utils import PATHOLOGY_TO_MASK_GROUP, MASK_GROUPS, MASK_GROUP_IDX
+from agm_backward import (
+    GraphCut,
+    build_mask_groups,
+    cut_at_module_output,
+    describe_cut,
+    group_bce,
+    register_block_mask_hooks,
+    resolve_cut_index,
+)
+from utils import MASK_GROUPS, describe_num_workers, resolve_num_workers
 
 
 # ------------------------------------------------------------------ #
@@ -79,6 +100,11 @@ CONFIG.update({
     "pretrain_path":        None, #"models/best_densenet.pt"
     "mixup":                False,
     "dropout_rate":         0.3,
+    # "auto" sizes the loader from the CPUs actually granted to this rank; an
+    # int overrides it. The ERSM loader costs ~4x the plain one per sample
+    # (three mask .npy on top of the JPEG, and a 4-channel geometric
+    # transform), so it is the one that starves the GPU first.
+    "num_workers":          "auto",
 })
 
 
@@ -279,24 +305,33 @@ def build_enhanced_loaders(
         img_transform=img_val, color_mode="grayscale",
     )
 
-    pin = torch.cuda.is_available()
+    n_workers = resolve_num_workers(CONFIG.get("num_workers"))
+    if rank == 0:
+        print(describe_num_workers(n_workers))
+
+    # persistent_workers keeps the pool alive across epochs: with 100 epochs a
+    # fresh pool every epoch pays worker start-up each time and throws away the
+    # page cache each worker has warmed on the mask files. prefetch_factor
+    # keeps more batches in flight so one slow mask read does not stall the GPU.
+    loader_kwargs = dict(num_workers=n_workers, pin_memory=torch.cuda.is_available())
+    if n_workers > 0:
+        loader_kwargs.update(persistent_workers=True, prefetch_factor=4)
+
     if world_size > 1:
         train_sampler = DistributedSampler(
             train_ds, num_replicas=world_size, rank=rank, shuffle=True, drop_last=True,
         )
         train_loader = DataLoader(
             train_ds, batch_size=CONFIG["batch_size"], sampler=train_sampler,
-            num_workers=CONFIG["num_workers"], pin_memory=pin,
+            **loader_kwargs,
         )
     else:
         train_sampler = None
         train_loader = DataLoader(
-            train_ds, batch_size=CONFIG["batch_size"], shuffle=True,
-            num_workers=CONFIG["num_workers"], pin_memory=pin,
+            train_ds, batch_size=CONFIG["batch_size"], shuffle=True, **loader_kwargs,
         )
     valid_loader = DataLoader(
-        valid_ds, batch_size=CONFIG["batch_size"], shuffle=False,
-        num_workers=CONFIG["num_workers"], pin_memory=pin,
+        valid_ds, batch_size=CONFIG["batch_size"], shuffle=False, **loader_kwargs,
     )
     return train_loader, valid_loader, train_sampler
 
@@ -393,17 +428,16 @@ def train(
     # Keep a reference to the unwrapped model for state_dict / backbone access
     _raw_model = model.module if isinstance(model, DDP) else model
 
-    _label_cols = CONFIG["label_cols"]
-    _group_info: Dict[str, dict] = {}
-    _group_order: List[str] = []
-    for _k, _col in enumerate(_label_cols):
-        _group = PATHOLOGY_TO_MASK_GROUP[_col]
-        if _group not in _group_info:
-            _group_info[_group] = {"ks": [], "mask_ch": MASK_GROUP_IDX[_group]}
-            _group_order.append(_group)
-        _group_info[_group]["ks"].append(_k)
-    _groups     = [_group_info[g] for g in _group_order]
+    _groups     = build_mask_groups(CONFIG["label_cols"])
     _num_groups = len(_groups)
+
+    # Where the grouped backwards stop and their gradients are added together.
+    # None means no block is masked, so there is nothing to share and each
+    # group falls back to a full backward pass.
+    n_blocks = len(block_layers)
+    i_cut    = resolve_cut_index(n_blocks, gm_weights)
+    if is_main():
+        print(describe_cut(n_blocks, gm_weights, i_cut))
 
     resume_path   = CONFIG.get("resume_path")
     pretrain_path = CONFIG.get("pretrain_path")
@@ -460,75 +494,80 @@ def train(
 
             optimizer.zero_grad(set_to_none=True)
 
-            n_blocks  = len(block_layers)
-            feat_maps: List[Optional[torch.Tensor]] = [None] * n_blocks
-            fwd_hooks = []
-            for i, layer in enumerate(block_layers):
-                def _make_fwd(idx_: int):
-                    def _h(*args) -> None:
-                        feat_maps[idx_] = args[2]
-                    return _h
-                fwd_hooks.append(layer.register_forward_hook(_make_fwd(i)))
+            # The ENTIRE step — forward included — runs inside no_sync().
+            # DDP arms its reducer in forward(), not in backward(): with the
+            # forward outside the context the reducer stays live and fires on
+            # the first backward, which wrapping only the backwards does not
+            # prevent (PyTorch's own no_sync() docstring: "The forward pass
+            # should be included inside the context manager, or else gradients
+            # will still be synchronized").
+            #
+            # Leaving it armed is actively wrong here, on two counts. DDP's
+            # forward-time search for unused parameters walks the graph from
+            # the logits and stops at the cut, so it marks the whole lower half
+            # of the network unused — even though the shared backward does
+            # produce gradients there. And every autograd hook writes DDP's
+            # local_used_map, which is only reset when the reducer finalises:
+            # the hooks fired by the later backwards leave that map dirty, and
+            # the NEXT step then fails with "Encountered gradient which is
+            # undefined, but still allreduced by DDP reducer".
+            #
+            # With the whole step inside no_sync() the reducer is never armed;
+            # gradients are averaged manually after the loop with a single flat
+            # all_reduce. The one thing this gives up is DDP's per-forward
+            # buffer broadcast, so each rank keeps its own BatchNorm running
+            # stats — but that broadcast copies rank 0's stats to the others,
+            # and rank 0 is the only rank that validates and saves, so the
+            # checkpoint and the reported metrics are unchanged.
+            step_ctx = model.no_sync() if isinstance(model, DDP) else contextlib.nullcontext()
+            with step_ctx:
+                feat_maps: List[Optional[torch.Tensor]] = [None] * n_blocks
+                cut       = GraphCut()
+                fwd_hooks = []
+                # The cut hook is registered FIRST so the capture hook on the same
+                # block sees the replaced (detached) tensor: that leaf is where the
+                # gate for the cut block belongs, and it is what the grouped
+                # backwards accumulate their gradients on.
+                if i_cut is not None:
+                    fwd_hooks.append(cut_at_module_output(block_layers[i_cut], cut))
+                for i, layer in enumerate(block_layers):
+                    def _make_fwd(idx_: int):
+                        def _h(*args) -> None:
+                            feat_maps[idx_] = args[2]
+                        return _h
+                    fwd_hooks.append(layer.register_forward_hook(_make_fwd(i)))
 
-            logits = model(images)
+                logits = model(images)
 
-            for h in fwd_hooks:
-                h.remove()
+                for h in fwd_hooks:
+                    h.remove()
 
-            pw       = getattr(criterion, "pos_weight", None)
-            n_blocks = len(feat_maps)
+                pw = getattr(criterion, "pos_weight", None)
 
-            for gi, info in enumerate(_groups):
-                ks      = info["ks"]
-                mask_ch = info["mask_ch"]
-                is_last = gi == _num_groups - 1
+                for gi, info in enumerate(_groups):
+                    is_last = gi == _num_groups - 1
 
-                bwd_hooks = []
-                for i, fm in enumerate(feat_maps):
-                    if fm is None or not fm.requires_grad:
-                        continue
-                    w_idx = min(
-                        int(i * len(gm_weights) / n_blocks),
-                        len(gm_weights) - 1,
+                    bwd_hooks = register_block_mask_hooks(
+                        feat_maps, spatial_masks, info["mask_ch"], gm_weights,
+                        first_block=0 if i_cut is None else i_cut,
                     )
-                    block_weight = gm_weights[w_idx]
-                    mk = F.interpolate(
-                        spatial_masks[:, mask_ch : mask_ch + 1],
-                        size=fm.shape[-2:],
-                        mode="bilinear",
-                        align_corners=False,
-                    )
-                    bwd_hooks.append(
-                        fm.register_hook(
-                            lambda g, m=mk, w=block_weight: g * ((1.0 - w) + w * m)
-                        )
+
+                    group_loss = group_bce(
+                        logits, labels, label_mask, info["ks"], pw, smoothing,
                     )
 
-                group_loss = None
-                for k in ks:
-                    t_k = labels[:, k]
-                    if smoothing > 0.0:
-                        t_k = t_k * (1.0 - smoothing) + 0.5 * smoothing
-                    pw_k  = pw[k : k + 1] if pw is not None else None
-                    raw_k = F.binary_cross_entropy_with_logits(
-                        logits[:, k], t_k, pos_weight=pw_k, reduction="none"
-                    )
-                    lmask_k = label_mask[:, k]
-                    loss_k  = (raw_k * lmask_k).sum() / lmask_k.sum().clamp(min=1.0)
-                    group_loss = loss_k if group_loss is None else group_loss + loss_k
-
-                # All backward passes run inside no_sync() to prevent DDP's
-                # reducer from firing mid-loop. prepare_for_backward() is called
-                # during forward() (outside no_sync) which arms the C++ reducer;
-                # keeping every backward in no_sync() stops it from marking
-                # parameters "ready" multiple times. Gradients are averaged
-                # manually after the loop with a single flat all_reduce.
-                bwd_ctx = model.no_sync() if isinstance(model, DDP) else contextlib.nullcontext()
-                with bwd_ctx:
+                    # Stops at the cut, a graph leaf: only the blocks above it are
+                    # traversed. retain_graph applies to that upper half only —
+                    # the lower half is never visited here, so its buffers survive
+                    # for the shared backward below.
                     group_loss.backward(retain_graph=not is_last)
 
-                for h in bwd_hooks:
-                    h.remove()
+                    for h in bwd_hooks:
+                        h.remove()
+
+                # One backward for the whole lower half, carrying the sum of the
+                # masked gradients every group left on the cut tensor.
+                cut.backward()
 
             # Manual gradient averaging across ranks (replaces DDP's automatic
             # all_reduce, which cannot handle multiple backward passes per batch).
@@ -662,7 +701,11 @@ def main() -> None:
     raw_model = model   # reference before DDP wrapping for backbone/head access
 
     if world_size > 1:
-        model = DDP(model, device_ids=[int(os.environ["LOCAL_RANK"])], find_unused_parameters=True)
+        # find_unused_parameters is off: the reducer is never armed (the whole
+        # step runs inside no_sync()), so its per-forward graph search would
+        # only cost time. Gradients are all-reduced manually in train().
+        model = DDP(model, device_ids=[int(os.environ["LOCAL_RANK"])],
+                    find_unused_parameters=False)
 
     block_layers = get_all_block_layers(raw_model, CONFIG["model_name"])
 
@@ -689,7 +732,7 @@ def main() -> None:
         model, train_loader, valid_loader,
         criterion, optimizer, scheduler,
         block_layers,
-        CONFIG["epochs"], model_path, device,
+        CONFIG["epochs"], device,
         train_sampler=train_sampler,
     )
 

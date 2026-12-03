@@ -95,7 +95,7 @@ CONFIG = {
     "pretrain_path": None,
     "model_name":    "deit_tiny",
     "dropout_rate":  0.3,
-    "mixup":         False,
+    "mixup":         True,
     "resume_path":   None,
 
     "image_size":    224,
@@ -103,7 +103,7 @@ CONFIG = {
     "epochs":        100,
     "warmup_epochs": 5,
     "learning_rate": 1e-4,
-    "weight_decay":  1e-4,
+    "weight_decay":  0.05,
     "num_workers":   4,
     "seed":          0,
     "freeze_backbone_epochs": 3,
@@ -240,6 +240,7 @@ def build_train_val_loaders(rank: int = 0, world_size: int = 1) -> Tuple[DataLoa
         transforms.RandomAdjustSharpness(sharpness_factor=2, p=0.3),
         transforms.GaussianNoise(mean=0.0, sigma=0.02, clip=True),
         transforms.Normalize(mean=[0.449], std=[0.226]),
+        transforms.RandomErasing(p=0.25, scale=(0.02, 0.33), ratio=(0.3, 3.3), value=0),
     ])
 
     valid_transforms = transforms.Compose([
@@ -712,9 +713,9 @@ def main():
 
     criterion = CustomBCEWithLogitsLoss(pos_weight=_get_pos_weight(train_loader, device))
     optimizer = optim.AdamW([
-        {"params": model.backbone_parameters(), "lr": CONFIG["learning_rate"] * 0.1, "weight_decay": 0.0},
+        {"params": model.backbone_parameters(), "lr": CONFIG["learning_rate"] * 0.1, "weight_decay": CONFIG["weight_decay"]},
         {"params": model.head_parameters(),     "lr": CONFIG["learning_rate"], "weight_decay": CONFIG["weight_decay"]},
-    ], betas=(0.95, 0.95))
+    ], betas=(0.9, 0.999))
 
     if use_ddp:
         model = DDP(model, device_ids=[local_rank], find_unused_parameters=True)
