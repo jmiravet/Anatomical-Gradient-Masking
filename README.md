@@ -1,76 +1,141 @@
-# CXR Multi-label Classification con ERSM
+# Anatomically Guided Gradient Masking (EAGLE)
 
-Clasificación multi-etiqueta de radiografías de tórax (CXR) sobre CheXpert y
-VinDr-CXR, guiada por un prior anatómico —**ERSM** (*Explainability-guided
-Region Selection Method*)— que restringe tanto la evaluación de explicabilidad
-(Grad-CAM) como el propio entrenamiento (mediante *anatomical gradient
-masking*, AGM) a la región de la imagen relevante para cada patología.
+This repository contains the code used to train and evaluate the models reported in:
 
-Patologías objetivo: `Cardiomegaly`, `Lung Opacity`, `Consolidation`,
-`Atelectasis`, `Pneumothorax`, `Pleural Effusion`.
+> Jose I. Mestre, Núria Moreno-Chamorro, Maribel Castillo, José I. Aliaga, Manuel F. Dolz.
+> **Anatomically guided gradient masking for chest X-ray pathology detection and localization.**
+> *Information Processing and Management*, 64 (2027) 105310.
+> [https://doi.org/10.1016/j.ipm.2026.105310](https://doi.org/10.1016/j.ipm.2026.105310)
 
-## Instalación
+The paper proposes **EAGLE** (Explainable Anatomically-Grounded LEarning), a training framework that embeds anatomical priors into multi-label chest X-ray (CXR) classification. It works in two stages:
+
+1. **Anatomical mask generation.** The organ-location pipeline of ERSM (Enhanced ROI Selection Method) segments the lungs of every frontal CheXpert radiograph and derives three soft group masks per image, with no manual annotation: full lung (M^L), lower lung zones for pleural effusion (M^E), and the mediastinum for cardiomegaly (M^C).
+2. **Anatomical Gradient Masking (AGM).** During training, the gradient that reaches the layer read by Grad-CAM is attenuated outside the mask of each pathology group. AGM is applied at `denseblock4` for DenseNet-121 and at `blocks[-1].norm1` for DeiT-Tiny/16. It acts only on the backward pass, so inference is unchanged.
+
+Target pathologies: Cardiomegaly, Lung Opacity, Consolidation, Atelectasis, Pneumothorax, and Pleural Effusion. Models are trained on [CheXpert](https://stanfordmlgroup.github.io/competitions/chexpert/). [VinDr-CXR](https://physionet.org/content/vindr-cxr/) is used only as a held-out test set for localization against radiologist bounding boxes. No VinDr-CXR image is seen during training.
+
+The repository holds code only. Datasets, trained weights, result files, and figures are not included.
+
+## Installation
 
 ```bash
 pip install -r requirements.txt
 ```
 
-Los scripts de entrenamiento con ViT requieren además `timm` (ya listado en
-`requirements.txt` si se usan `train_vit*.py`).
+The experiments in the paper ran on Python 3.11, PyTorch 2.12 (CUDA 12.6), torchvision 0.27, NumPy 2.4, scikit-learn 1.8, and OpenCV 4.13, on a single NVIDIA H100.
 
-## Estructura de los scripts (raíz)
+Dataset paths are set in the `CONFIG` dictionary at the top of each script (by default `/scratch/CheXpert-v1.0/...` and `/scratch/VinDr/...`). Edit them to match your local copies.
 
-### Métodos generales
+## Reproducing the paper
 
-| Script | Contenido |
+Run the steps in this order:
+
+1. **Stage 1, anatomical masks.** `roi_dataset_chexpert_all.py` computes the three group masks for every frontal CheXpert image (saved as `.npy`) and writes the CSVs that the AGM training scripts read.
+2. **Stage 2, training.** Train the baseline and the AGM model for each backbone:
+   - DenseNet-121: `train_cnn.py` (Baseline) and `train_cnn_agm.py` (EAGLE).
+   - DeiT-Tiny/16: `train_vit.py` (Baseline) and `train_vit_agm.py` (EAGLE).
+   - Random-mask control: `train_cnn_random_mask.py`. By default it uses `--keep-prob match_ersm`, which matches the average fraction of suppressed positions of the anatomical masks.
+3. **Evaluation.** `evaluate.py` scores the trained checkpoints. It prints the results and, with `--output`, also saves them as JSON:
+
+   ```bash
+   # ROC-AUC / PR-AUC on the CheXpert train and validation splits
+   python evaluate.py classification --backbone densenet \
+       --checkpoint Baseline=models/best_densenet_baseline_v4.pt \
+       --checkpoint EAGLE=models/best_densenet_enhanced_fullbackward_v4.pt
+
+   # Grad-CAM localization against the VinDr-CXR radiologist boxes
+   python evaluate.py localization --backbone densenet \
+       --baseline models/best_densenet_baseline_v4.pt \
+       --agm      models/best_densenet_enhanced_fullbackward_v4.pt
+
+   # Perturbation-based explainability (DenseNet-121)
+   python evaluate.py perturbation \
+       --baseline models/best_densenet_baseline_v4.pt \
+       --agm      models/best_densenet_enhanced_fullbackward_v4.pt
+   ```
+
+   Use `--backbone deit_tiny` with the DeiT-Tiny checkpoints. The VinDr-CXR paths are set at the top of `evaluate.py`.
+
+The training scripts write checkpoints to `models/best_<run_name>.pt` (highest validation macro ROC-AUC) and, except for the AGM scripts, also `models/last_<run_name>.pt`.
+
+### Where each result comes from
+
+| Paper | Training | Evaluation |
+|---|---|---|
+| Table 3, sample counts | | `dataset_stats.py` |
+| Table 4, classification, DenseNet-121 | `train_cnn.py`, `train_cnn_agm.py` | `evaluate.py classification --backbone densenet` |
+| Table 6, classification, DeiT-Tiny | `train_vit.py`, `train_vit_agm.py` | `evaluate.py classification --backbone deit_tiny` |
+| Table 7, localization, DenseNet-121 | as Table 4 | `evaluate.py localization --backbone densenet` |
+| Table 8, localization, DeiT-Tiny | as Table 6 | `evaluate.py localization --backbone deit_tiny` |
+| Table 9, perturbation-based explainability | as Table 4 | `evaluate.py perturbation` |
+| Table 10, random-mask ablation | `train_cnn_random_mask.py` | `evaluate.py classification` with the three DenseNet-121 checkpoints |
+| Fig. 8 and Section 6.3, training cost per batch | | `bench_backward.py` |
+
+## Repository contents
+
+### Core methods
+
+| Script | Description |
 |---|---|
-| [ersm.py](ersm.py) | Implementación de ERSM: `segment_lungs` (segmentación pulmonar por Multi-Otsu + morfología), `get_anatomical_mask` (máscara [0,1] específica por patología: tercio inferior del pulmón para derrame pleural, silueta cardiaca para cardiomegalia, unión pulmonar completa para el resto) y `apply_ersm` como punto de entrada. `intersect_cam_with_mask` combina un heatmap Grad-CAM con la máscara anatómica para producir el CAM refinado usado en evaluación. |
-| [gradcam.py](gradcam.py) | Utilidades Grad-CAM: clase `GradCAM` para inferencia sobre una sola imagen, `batch_grad_cam` para calcular Grad-CAM de todo un batch en un único `autograd.grad` (usado durante entrenamiento con AGM, sin pase forward extra), `get_target_layer` (resuelve la capa objetivo según arquitectura) y `load_cxr_model` (carga checkpoints de `train_cnn.py`, de sus variantes AGM o de modelos convertidos desde Keras). |
-| [utils.py](utils.py) | Wrappers `SequentialModel` / `FunctionalModel` para reconstruir arquitecturas Keras en PyTorch (usados por `keras_to_pytorch.py`), y las constantes compartidas `MASK_GROUPS` / `PATHOLOGY_TO_MASK_GROUP` que mapean cada patología a uno de los 3 grupos de máscara ERSM (`Cardiomegaly`, `Pleural Effusion`, `Lung`). |
+| [ersm.py](ersm.py) | ERSM organ location: lung segmentation (`segment_lungs`, multi-Otsu thresholding and morphology), pathology-specific soft masks (`get_anatomical_mask`), and `intersect_cam_with_mask`, which applies ERSM as a post-hoc correction to a Grad-CAM heatmap (the ERSM rows of the localization tables). |
+| [agm_backward.py](agm_backward.py) | Efficient AGM backward pass. Each group backward stops at the shallowest masked block; the masked gradients are summed there and one shared backward carries them through the rest of the network. This gives exactly the same gradients as running one full backward per group (see `bench_backward.py`). |
+| [gradcam.py](gradcam.py) | Grad-CAM for CNNs (`GradCAM`) and ViTs (`ViTGradCAM`, on the patch tokens of `blocks[-1].norm1`), target-layer resolution, and `load_cxr_model` for every checkpoint type produced here. |
+| [utils.py](utils.py) | Shared constants mapping each pathology to its mask group (`MASK_GROUPS`, `PATHOLOGY_TO_MASK_GROUP`) and DataLoader worker sizing. |
 
-### Generación de datasets (máscaras ERSM y splits)
+### Data preparation
 
-| Script | Contenido |
+| Script | Description |
 |---|---|
-| [split_vindr.py](split_vindr.py) | Divide `train.csv` de VinDr-CXR en `train_split.csv` / `val_split.csv` a nivel de imagen, usando estratificación iterativa multi-etiqueta (Sechidis et al. 2011) para preservar la proporción de cada patología en ambos splits. |
-| [roi_dataset_chexpert_all.py](roi_dataset_chexpert_all.py) | Precalcula, para todas las imágenes frontales de CheXpert, una máscara ERSM por grupo (3 por imagen: `Cardiomegaly`, `Pleural Effusion`, `Lung`) y genera un CSV con las rutas a las máscaras `.npy` más estadísticas de cobertura/std, sin aplicar ningún filtro de calidad. |
-| [roi_dataset_vindr.py](roi_dataset_vindr.py) | Equivalente a lo anterior pero para VinDr-CXR: agrega las anotaciones por radiólogo a nivel de imagen (regla `n_rads`), calcula las 3 máscaras ERSM por imagen y escribe el CSV listo para `finetune_vindr_agm.py`. |
+| [roi_dataset_chexpert_all.py](roi_dataset_chexpert_all.py) | Stage 1 of EAGLE: precomputes one mask per group (Cardiomegaly, Pleural Effusion, Lung) for all frontal CheXpert images and writes a CSV with the mask paths and coverage statistics. |
+| [dataset_stats.py](dataset_stats.py) | Descriptive statistics of CheXpert and VinDr-CXR (sample, patient, and per-pathology counts), using the same filtering and labeling rules as training. |
 
-### Entrenamiento
+### Training
 
-| Script | Contenido |
+| Script | Description |
 |---|---|
-| [train_cnn.py](train_cnn.py) | Pipeline baseline: CNN (DenseNet-121/169 o ResNet-50/152) preentrenada en ImageNet y afinada sobre CheXpert. Entrada 320×320, selección de modelo por ROC-AUC macro en validación, con evaluación opcional sobre un subconjunto independiente (p. ej. VinDr-CXR). |
-| [train_cnn_agm.py](train_cnn_agm.py) | Variante con **anatomical gradient masking**: en vez de un único `loss.backward()`, hace un backward agrupado por cada uno de los 3 grupos ERSM, y en cada uno aplica un `register_hook` sobre la salida de cada bloque convolucional que atenúa el gradiente fuera de la región anatómica, a múltiples escalas espaciales (no solo en la capa objetivo de Grad-CAM). Consume el CSV generado por `roi_dataset_chexpert_all.py`. |
-| [train_cnn_random_mask.py](train_cnn_random_mask.py) | **Ablación** de `train_cnn_agm.py`: idéntico en todo (mismo CSV, augmentations, backbone, pérdida y calendario de pesos por bloque) salvo en el origen de la máscara, que pasa a ser una máscara binaria aleatoria de ceros y unos muestreada en cada iteración (tipo dropout, pero solo en el backward). Al compartir la misma máscara todas las patologías, basta un único backward. `--keep-prob match_ersm` iguala la fracción de gradiente conservada a la cobertura media de las máscaras ERSM. Guarda `best_` y `last_` (modelo final) en el formato de `train_cnn.py`. |
-| [train_vit.py](train_vit.py) | Baseline equivalente a `train_cnn.py` pero con backbone ViT (DeiT-Tiny/16 por defecto, con DeiT-Small y ViT-Small también disponibles vía `timm`). Entrada 224×224. **Work in progress.** |
-| [train_vit_agm.py](train_vit_agm.py) | Variante AGM de `train_vit.py`. Al no existir jerarquía multi-escala en un ViT, el enmascarado de gradiente se aplica en un único punto: la salida del último bloque transformer, remuestreando cada máscara ERSM a la resolución del grid de patches. **Work in progress.** |
-| [finetune_vindr.py](finetune_vindr.py) | Adaptación de dominio: parte de un modelo baseline entrenado en CheXpert y lo afina con LR muy bajo sobre VinDr-CXR (normalización de píxel específica de VinDr, BatchNorm congelado). |
-| [finetune_vindr_agm.py](finetune_vindr_agm.py) | Igual que `finetune_vindr.py` pero partiendo de un modelo AGM y manteniendo el enmascarado de gradiente multi-escala durante el ajuste fino sobre VinDr-CXR. |
+| [train_cnn.py](train_cnn.py) | Baseline: ImageNet-pretrained DenseNet-121 fine-tuned on CheXpert at 320×320. AdamW with differential learning rates, cosine schedule with warmup, 100 epochs, batch size 128, U-Ones for Atelectasis and U-Zeros for the other pathologies. |
+| [train_cnn_agm.py](train_cnn_agm.py) | EAGLE with DenseNet-121: same setup as the baseline, plus one masked backward per anatomical group. Reads the CSV from `roi_dataset_chexpert_all.py`. |
+| [train_cnn_random_mask.py](train_cnn_random_mask.py) | Random-mask control (Section 6.7): identical to `train_cnn_agm.py` except that the anatomical masks are replaced by a single random binary mask, shared by all pathologies and resampled at every iteration. |
+| [train_vit.py](train_vit.py) | Baseline with DeiT-Tiny/16 at 224×224 (`timm`). |
+| [train_vit_agm.py](train_vit_agm.py) | EAGLE with DeiT-Tiny/16: the group masks are resized to the 14×14 patch grid and applied to the patch-token gradient at `blocks[-1].norm1`. The CLS token is not masked. |
 
-### Conversión de modelos previos (TensorFlow → PyTorch)
+### Evaluation
 
-| Script | Contenido |
+| Script | Description |
 |---|---|
-| [keras_to_pytorch.py](keras_to_pytorch.py) | Convierte un modelo Keras `.h5` (arquitectura previa del proyecto, entrenada con las 14 etiquetas originales de CheXpert) a un modelo PyTorch equivalente capa a capa (Conv2D, Depthwise/Transpose, BatchNorm, LayerNorm, LSTM/GRU, MultiHeadAttention, modelos Sequential y Functional, etc.), verifica numéricamente la conversión y adapta la capa de salida a las 6 patologías objetivo de este proyecto. El resultado es cargable por `gradcam.load_cxr_model(..., model_source="keras_converted")`. |
+| [evaluate.py](evaluate.py) | Three subcommands. `classification`: per-pathology and macro ROC-AUC / PR-AUC on CheXpert for any number of checkpoints, with uncertain training labels excluded per pathology. `localization`: RMA, RRA, and IoU@0.10/0.25/0.50 on VinDr-CXR for the Baseline Grad-CAM, the ERSM mask, the Baseline Grad-CAM corrected with ERSM, and the AGM model's Grad-CAM, over all positive images and at AGM confidence ≥0.8 and ≥0.9 (mean per radiologist, then across radiologists). `perturbation`: occlusion sensitivity, deletion/insertion, and artifact perturbation for the DenseNet-121 Baseline and AGM models. |
+| [bench_backward.py](bench_backward.py) | Per-phase timing of one training batch for the baseline, the literal AGM with one full backward per group, and the shared-backward AGM, with an optional check that both AGM variants give the same gradients. |
 
-### Evaluación
+### Auxiliary scripts not used for the paper's results
 
-| Script | Contenido |
+| Script | Description |
 |---|---|
-| [generate_paper_outputs.py](generate_paper_outputs.py) | Genera las tablas de evaluación de `borrador.tex` a partir de los modelos y datasets ya entrenados/generados: tablas de clasificación (ROC-AUC/PR-AUC en CheXpert Train/Val y VinDr-CXR) y tablas de localización (RMA, RRA, IoU a distintos umbrales de confianza), para CNN y ViT. Cada generador es autocontenido; se invocan por nombre desde el diccionario `ALL` al final del fichero. |
-| [generate_new_outputs.py](generate_new_outputs.py) | Tablas de evaluación de los **experimentos nuevos**. `table_cls_ablation`: ROC-AUC y PR-AUC por patología y macro avg. sobre CheXpert Train y Val para los tres modelos (`BL` baseline, `Ours` AGM, `Ablation` máscara binaria aleatoria), evaluados en una única pasada por split. `table_batch_timing`: coste de un batch de entrenamiento desglosado en forward / backward (por grupo de máscara) / optimizador, para BL, AGM-full y la implementación actual. `table_explainability`: explicabilidad basada en perturbaciones sobre las mismas imágenes de VinDr que `table_localization_all`, solo `BL` y `Ours` — *occlusion sensitivity* (Zeiler & Fergus 2014), tests de *deletion/insertion* (Petsiuk et al. 2018) y *artifact perturbation* (invarianza a un marcador radioopaco pegado fuera de los pulmones). `table_bootstrap`: intervalos de confianza bootstrap al 95% (percentil y BCa) para cada ROC-AUC/PR-AUC por patología y macro sobre las 202 imágenes de validación de CheXpert, más un **test bootstrap pareado** de `Ours` − `BL` (el mismo remuestreo puntúa ambos modelos) con ajuste de Holm entre patologías; cachea las predicciones por imagen (`table_bootstrap_preds.npz`), así que reejecutarlo con otros ajustes no necesita GPU ni reentrenar. `table_localization_bootstrap`: el mismo análisis bootstrap aplicado a las métricas de **localización** de VinDr (RMA, RRA, IoU@.10/.25/.50) de `table_localization_all`, para sus cuatro métodos y los dos umbrales de confianza. Remuestreo **agrupado por imagen** (los tres radiólogos anotan la misma radiografía, así que sus cajas están correlacionadas), conservando el promedio en dos niveles dentro de cada réplica; cachea las métricas por registro en `table_localization_bootstrap_records.csv`. Las celdas con menos de `BOOTLOC_MIN_IMAGES` imágenes se reportan sin intervalo. `table_explainability_all`: las mismas métricas de perturbación pero sobre **todos los casos positivos** de cada patología (una caja de radiólogo), sin filtro de confianza, para separar "mejores explicaciones donde el modelo ya está seguro" de "mejores explicaciones en general". Las tablas de localización incluyen ahora un grupo de columnas **All positives** junto a las de confianza ≥0.8 y ≥0.9. Cada tabla tiene su `*_tex` con el render LaTeX. Misma métrica, transformaciones y enmascarado de incertidumbre que `table_cls_all`, así que las columnas `BL`/`Ours` son comparables con las tablas ya publicadas. |
+| [finetune_vindr.py](finetune_vindr.py) | Fine-tuning of a CheXpert baseline on VinDr-CXR. Not used in the paper, where VinDr-CXR is a held-out test set, but `dataset_stats.py` imports its VinDr-CXR loading and labeling functions. |
+| [finetune_vindr_agm.py](finetune_vindr_agm.py) | The same fine-tuning, starting from an AGM model and keeping the gradient masking. |
+| [split_vindr.py](split_vindr.py), [roi_dataset_vindr.py](roi_dataset_vindr.py) | Train/validation split and ERSM masks for VinDr-CXR, used only by the fine-tuning scripts. |
+| [keras_to_pytorch.py](keras_to_pytorch.py) | Converts a Keras `.h5` model from an earlier TensorFlow implementation to PyTorch. |
 
-## Flujo de trabajo típico
+## Related work
 
-1. `split_vindr.py` — preparar los splits de VinDr-CXR.
-2. `roi_dataset_chexpert_all.py` / `roi_dataset_vindr.py` — precalcular las máscaras ERSM.
-3. `train_cnn.py` (baseline) y/o `train_cnn_agm.py` (con AGM) — entrenar sobre CheXpert. Las variantes `train_vit*.py` siguen el mismo esquema pero están en desarrollo.
-4. `finetune_vindr.py` / `finetune_vindr_agm.py` — adaptar el modelo resultante a VinDr-CXR.
-5. `generate_paper_outputs.py` / `generate_new_outputs.py` — evaluar los modelos y producir las tablas.
+ERSM was introduced as a post-hoc correction of Grad-CAM heatmaps in:
 
-`bench_backward.py` mide el coste por fase (forward/backward/optimizador) de un batch de entrenamiento para las distintas estrategias de backward, y `dataset_stats.py` imprime estadísticas descriptivas de los datasets.
+> Núria Moreno-Chamorro, Maribel Castillo, José I. Aliaga, Manuel F. Dolz.
+> Enhanced ROI selection in deep learning heatmaps: Refining pathology detection in chest X-ray imaging.
+> In *2025 3rd International Conference on Foundation and Large Language Models (FLLM)*, pp. 1151–1158.
+> [https://doi.org/10.1109/FLLM67465.2025.11391133](https://doi.org/10.1109/FLLM67465.2025.11391133)
 
-Este repositorio no incluye datasets, checkpoints/pesos, CSV de resultados ni figuras.
+## Citation
 
-`keras_to_pytorch.py` es independiente de este flujo: solo se usa una vez para migrar checkpoints heredados de una implementación previa en TensorFlow/Keras.
+If you use this code, please cite:
+
+```bibtex
+@article{mestre2027anatomically,
+  title   = {Anatomically guided gradient masking for chest {X}-ray pathology detection and localization},
+  author  = {Mestre, Jose I. and Moreno-Chamorro, N{\'u}ria and Castillo, Maribel and Aliaga, Jos{\'e} I. and Dolz, Manuel F.},
+  journal = {Information Processing and Management},
+  volume  = {64},
+  pages   = {105310},
+  year    = {2027},
+  doi     = {10.1016/j.ipm.2026.105310}
+}
+```

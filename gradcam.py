@@ -13,8 +13,8 @@ from typing import Optional, Tuple
 # here rather than imported from train_vit_agm.py. That module mutates the
 # CONFIG dict shared with train_vit.py at import time (module-level
 # CONFIG.update({...})), so importing anything from it as a side channel
-# would silently corrupt train_vit.CONFIG for any other generator running
-# in the same process (e.g. table_cls_vit in generate_paper_outputs.py).
+# would silently corrupt train_vit.CONFIG for any other code running in the
+# same process (e.g. the classification evaluation in evaluate.py).
 
 
 # ------------------------------------------------------------------ #

@@ -59,7 +59,7 @@ Mask construction (config knobs, all under "random_mask_*"):
 
 Both the best-by-val-macro-ROC-AUC checkpoint and the end-of-training
 checkpoint are written, in the same format as train_cnn.py, so gradcam.py
-(load_cxr_model), finetune_vindr*.py and generate_paper_outputs.py can consume
+(load_cxr_model), finetune_vindr*.py and evaluate.py can consume
 them without changes.
 
 Typical ablation sweep:
