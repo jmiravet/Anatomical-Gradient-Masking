@@ -1,0 +1,85 @@
+cff-version: 1.2.0
+message: "If you use this software, please cite it as indicated below."
+type: software
+title: "EAGLE: anatomically guided gradient masking for chest X-ray pathology detection and localization"
+version: "1.1"
+date-released: "2026-12-17"
+abstract: >-
+  EAGLE (Explainable Anatomically-Grounded LEarning) is a PyTorch training
+  framework that embeds anatomical priors into multi-label chest X-ray
+  classification, so that Grad-CAM explanations focus on anatomically plausible
+  regions instead of spurious correlations. It generates soft anatomical masks
+  (full lung, lower lung zones, mediastinum) without manual annotation, and
+  applies Anatomical Gradient Masking (AGM) during training to attenuate the
+  gradients that fall outside the mask of each pathology group, leaving
+  inference unchanged. The repository includes the training scripts for
+  DenseNet-121 and DeiT-Tiny/16 on CheXpert, and the evaluation scripts for
+  classification, localization on VinDr-CXR, and perturbation-based
+  explainability used in the associated article.
+license: MIT
+repository-code: "https://github.com/jmiravet/Anatomical-Gradient-Masking"
+keywords:
+  - deep learning
+  - chest X-ray
+  - medical image analysis
+  - explainable AI
+  - anatomical priors
+  - gradient-based methods
+  - representation learning
+  - vision transformers
+authors:
+  - family-names: "Mestre"
+    given-names: "Jose I."
+    orcid: "https://orcid.org/0000-0001-5954-4131"
+    affiliation: "Universitat Politècnica de València"
+  - family-names: "Moreno-Chamorro"
+    given-names: "Núria"
+    orcid: "https://orcid.org/0000-0002-0087-917X"
+    affiliation: "Universitat Jaume I"
+  - family-names: "Castillo"
+    given-names: "Maribel"
+    orcid: "https://orcid.org/0000-0002-2826-3086"
+    affiliation: "Universitat Jaume I"
+  - family-names: "Aliaga"
+    given-names: "José I."
+    orcid: "https://orcid.org/0000-0001-8469-764X"
+    affiliation: "Universitat Jaume I"
+  - family-names: "Dolz"
+    given-names: "Manuel F."
+    orcid: "https://orcid.org/0000-0001-9466-3398"
+    affiliation: "Universitat Jaume I"
+references:
+  - type: article
+    title: "Anatomically guided gradient masking for chest X-ray pathology detection and localization"
+    authors:
+      - family-names: "Mestre"
+        given-names: "Jose I."
+      - family-names: "Moreno-Chamorro"
+        given-names: "Núria"
+      - family-names: "Castillo"
+        given-names: "Maribel"
+      - family-names: "Aliaga"
+        given-names: "José I."
+      - family-names: "Dolz"
+        given-names: "Manuel F."
+    journal: "Information Processing and Management"
+    year: 2027
+    volume: 64
+    start: 105310
+    doi: 10.1016/j.ipm.2026.105310
+  - type: conference-paper
+    title: "Enhanced ROI selection in deep learning heatmaps: Refining pathology detection in chest X-ray imaging"
+    authors:
+      - family-names: "Moreno-Chamorro"
+        given-names: "Núria"
+      - family-names: "Castillo"
+        given-names: "Maribel"
+      - family-names: "Aliaga"
+        given-names: "José I."
+      - family-names: "Dolz"
+        given-names: "Manuel F."
+    collection-title: "2025 3rd International Conference on Foundation and Large Language Models (FLLM)"
+    year: 2025
+    start: 1151
+    end: 1158
+    doi: 10.1109/FLLM67465.2025.11391133
